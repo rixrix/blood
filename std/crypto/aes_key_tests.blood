@@ -1,0 +1,110 @@
+/// FIPS 197 and NIST SP 800-38A vectors, longer messages checked against OpenSSL, and agreement
+/// between AES instructions and the bit-sliced core, for `std.crypto.AesKey`.
+namespace std.crypto;
+
+/// `(i * step + first) mod 256` for `i` in `0..n`.
+priv fn akt_ramp(n: u64, step: u64, first: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..n { out.push(((i * step + first) & 255).to_u8()) }
+    out
+}
+
+priv fn akt_block(k: AesKey, plain: str, cipher: str) fails { std.Malformed } {
+    let block = std.enc.hex_decode_vec(plain)?
+    k.encrypt_block(mut block.view_of_mut())
+    assert std.enc.hex_str(block) == cipher
+    k.decrypt_block(mut block.view_of_mut())
+    assert std.enc.hex_str(block) == plain
+}
+
+test "AesKey matches FIPS 197 appendix C" {
+    let plain = "00112233445566778899aabbccddeeff"
+    let k128 = AesKey.new(akt_ramp(16, 1, 0))?
+    akt_block(k128, plain, "69c4e0d86a7b0430d8cdb78070b4c55a")?
+    let k256 = AesKey.new(akt_ramp(32, 1, 0))?
+    akt_block(k256, plain, "8ea2b7ca516745bfeafc49904b496089")?
+}
+
+test "AesKey CBC matches SP 800-38A F.2" {
+    let plain = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+    let iv = akt_ramp(16, 1, 0)
+    let keys: [str; 2] = ["2b7e151628aed2a6abf7158809cf4f3c", "603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4"]
+    let sealed: [str; 2] = [
+        "7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b273bed6b8e3c1743b7116e69e222295163ff1caa1681fac09120eca307586e1a7",
+        "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b",
+    ]
+    for i in 0..2 {
+        let k = AesKey.new(std.enc.hex_decode_vec(keys[i])?)?
+        let data = std.enc.hex_decode_vec(sealed[i])?
+        let out = Vec.filled(data.len(), 0u8)
+        k.cbc_decrypt_into(iv, data, mut out.view_of_mut())
+        assert std.enc.hex_str(out) == plain
+    }
+}
+
+/// CBC and ECB of a 528-byte ramp, from `openssl enc -nopad`. 33 blocks cross two batch ends.
+test "AesKey matches OpenSSL across batches" {
+    let plain = akt_ramp(528, 7, 3)
+    let iv = akt_ramp(16, 1, 16)
+    let sizes: [u64; 2] = [16, 32]
+    let cbc: [str; 2] = ["76ec4eb674684e0cb274838e7b0c6ddd720b6eebe6d0f9938639409c2146674e", "3293c7e2c3add2af886eb34db8030b2acfe076425e2d5f0e0f83a77a854566c4"]
+    let ecb: [str; 2] = ["2d6796d1536f74c54d5eea6506f8c745afb268ce16b5fd7a843ed50fac186815", "212ce80695e5959c2298e17f5c7d4abf2d0bc24f346a3d58ca5a1bba7020b60f"]
+    for i in 0..2 {
+        let k = AesKey.new(akt_ramp(sizes[i], 11, 5))?
+        // Encrypt here with single blocks, then compare the digests.
+        let chained = plain.clone()
+        let single = plain.clone()
+        for b in 0..33 {
+            for j in 0..16 {
+                let prev = if b == 0 { iv[j] } else { chained[16 * (b - 1) + j] }
+                chained[16 * b + j] = chained[16 * b + j] ^ prev
+            }
+            k.encrypt_block(mut chained.items.slice_mut(16 * b, 16 * b + 16))
+            k.encrypt_block(mut single.items.slice_mut(16 * b, 16 * b + 16))
+        }
+        assert std.enc.hex_str(sha256(chained)) == cbc[i]
+        assert std.enc.hex_str(sha256(single)) == ecb[i]
+        for blocks in 0..34 {
+            let out = Vec.filled(16 * blocks, 0u8)
+            k.cbc_decrypt_into(iv, chained.view_of()[0..16 * blocks], mut out.view_of_mut())
+            assert out.view_of().eq(plain.view_of()[0..16 * blocks])
+        }
+    }
+}
+
+test "AesKey bit-sliced and hardware paths agree" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let sizes: [u64; 2] = [16, 32]
+    for n in sizes {
+        let key: Vec<u8> = []
+        for _ in 0..n { key.push((rng.next() & 255).to_u8()) }
+        let k = AesKey.new(key)?
+        for _ in 0..16 {
+            let start: [u8; 16] = [0; 16]
+            for i in 0..16 { start[i] = (rng.next() & 255).to_u8() }
+            let a = start
+            let b = start
+            k.encrypt_block(mut a)
+            aes_encrypt_one(k, mut b)
+            assert a == b
+            k.decrypt_block(mut b)
+            assert b == start
+        }
+    }
+}
+
+test "AesKey refuses other key lengths" {
+    for n in 0..65 {
+        let ok = try { let _ = AesKey.new(akt_ramp(n, 1, 0))?; true } catch { AeadError.InvalidKeyLength => false, _ => ? }
+        assert ok == (n == 16 || n == 32)
+    }
+}
+
+test "AesKey wipe clears every round key" {
+    let k = AesKey.new(akt_ramp(32, 3, 1))?
+    assert !k.is_wiped()
+    k.wipe()
+    assert k.is_wiped()
+    let s = Secret.new(AesKey.new(akt_ramp(16, 3, 1))?)
+    s.wipe()
+}
