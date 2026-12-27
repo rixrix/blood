@@ -1,0 +1,208 @@
+/// EARLY PRE-ALPHA and UNAUDITED. Do not use in production.
+/// APIs will change.
+///
+/// The raw AES-128 and AES-256 block cipher (FIPS 197) for formats and protocols that need a mode
+/// other than GCM, plus CBC decryption (NIST SP 800-38A §6.2). For new designs use [[AesGcmKey]]
+/// or [[chacha20_poly1305_seal]]: a bare block cipher hides neither repeated blocks nor changes to
+/// the ciphertext.
+///
+/// Encryption uses AES instructions where the target has them and the bit-sliced core in
+/// `aes.blood` elsewhere. Decryption always runs bit-sliced, sixteen blocks at a time. Neither path
+/// looks up memory or branches on secret data. Round keys and scratch buffers are cleared with
+/// `std.mem.volatile_zero`; clearing registers, spill slots and `--dev` copies is best-effort.
+///
+/// Tests: `aes_key_tests.blood`.
+namespace std.crypto;
+
+/// An expanded AES-128 or AES-256 key.
+///
+/// Intentionally non-`Copy` so round keys are never copied implicitly. Call [[AesKey.wipe]] when
+/// finished, or wrap in a [[Secret]]. Using a wiped key traps.
+pub struct AesKey {
+    /// FIPS 197 byte order, for AES instructions.
+    priv rk: [u8; 240]
+    /// The same round keys as bit planes, for the bit-sliced core.
+    priv keys: [u8; 3840]
+    priv rounds: u64
+}
+
+@inline
+priv fn AesKey.blank() -> AesKey { AesKey { rk: [0; 240], keys: [0; 3840], rounds: 0 } }
+
+/// Expands a 16-byte (AES-128) or 32-byte (AES-256) `key`. Fails [[AeadError.InvalidKeyLength]]
+/// for any other length.
+pub fn AesKey.new(key: [u8]) -> AesKey fails { AeadError } {
+    if key.len != AES128_KEY_LEN && key.len != AES256_KEY_LEN { fail AeadError.InvalidKeyLength }
+    let k = AesKey.blank()
+    k.rounds = aes_expand_rk(key, mut k.rk)
+    aes_rk_to_planes(k.rk, k.rounds, mut k.keys)
+    k
+}
+
+/// Overwrites the round keys in place and marks `k` as wiped.
+pub fn AesKey.wipe(mut k: AesKey) {
+    std.mem.volatile_zero(mut k.rk)
+    std.mem.volatile_zero(mut k.keys)
+    k.rounds = 0
+}
+
+/// Whether `k` is wiped: the round count and every round-key byte are zero.
+pub fn AesKey.is_wiped(k: AesKey) -> bool {
+    let acc: u8 = 0
+    for b in k.rk { acc = acc | b }
+    for b in k.keys { acc = acc | b }
+    acc == 0 && k.rounds == 0
+}
+
+impl Wipe for AesKey {
+    fn wipe_in_place(mut x: Self) { x.wipe() }
+    fn wipe_blank() -> Self { AesKey.blank() }
+    fn wipe_transfer(mut src: Self, mut dst: Self) {
+        dst.wipe()
+        for i in 0..240 { dst.rk[i] = src.rk[i] }
+        for i in 0..3840 { dst.keys[i] = src.keys[i] }
+        dst.rounds = src.rounds
+        src.wipe()
+    }
+}
+
+/// Encrypts one 16-byte block in place (FIPS 197 §5.1).
+pub fn AesKey.encrypt_block(k: AesKey, mut block: [u8]) requires block.len == AES_BLOCK_LEN && k.rounds != 0 {
+    // One CTR block over zeros, with `block` as the counter, is the cipher itself.
+    let zero: [u8; 16] = [0; 16]
+    let out: [u8; 16] = [0; 16]
+    if gcm_hw_ctr(mut out, k.rk[0..16 * (k.rounds + 1)], block, zero) {
+        let _ = std.slice.copy_bytes(mut block, out)
+    } else {
+        aes_encrypt_one(k, mut block)
+    }
+    std.mem.volatile_zero(mut out)
+}
+
+/// The bit-sliced form of [[AesKey.encrypt_block]].
+priv fn aes_encrypt_one(k: AesKey, mut block: [u8]) requires block.len == 16 && (k.rounds == 10 || k.rounds == 14) {
+    let batch: [u8; 256] = [0; 256]
+    let _ = std.slice.copy_bytes(mut batch[0..16], block)
+    aes_encrypt(k.keys, k.rounds, mut batch)
+    let _ = std.slice.copy_bytes(mut block, batch[0..16])
+    std.mem.volatile_zero(mut batch)
+}
+
+/// Decrypts one 16-byte block in place (FIPS 197 §5.3).
+pub fn AesKey.decrypt_block(k: AesKey, mut block: [u8]) requires block.len == AES_BLOCK_LEN && k.rounds != 0 {
+    let batch: [u8; 256] = [0; 256]
+    let _ = std.slice.copy_bytes(mut batch[0..16], block)
+    aes_decrypt(k.keys, k.rounds, mut batch)
+    let _ = std.slice.copy_bytes(mut block, batch[0..16])
+    std.mem.volatile_zero(mut batch)
+}
+
+/// Decrypts whole blocks of CBC ciphertext into `out` (NIST SP 800-38A §6.2). Padding stays in
+/// `out` for the caller to check.
+///
+/// CBC does not detect changes. Check a MAC over `iv` and `data` before calling this: reporting bad
+/// padding on ciphertext that was not checked lets an attacker decrypt it.
+pub fn AesKey.cbc_decrypt_into(k: AesKey, iv: [u8], data: [u8], mut out: [u8])
+    requires iv.len == AES_BLOCK_LEN && data.len % AES_BLOCK_LEN == 0 && out.len == data.len && k.rounds != 0 {
+    let batch: [u8; 256] = [0; 256]
+    let at: u64 = 0
+    while at < data.len {
+        let n = std.num.min(data.len - at, 256)
+        let _ = std.slice.copy_bytes(mut batch[0..n], data[at..at + n])
+        aes_decrypt(k.keys, k.rounds, mut batch)
+        for i in 0..n {
+            let prev = if at + i < 16 { iv[i] } else { data[at + i - 16] }
+            out[at + i] = batch[i] ^ prev
+        }
+        at += n
+    }
+    std.mem.volatile_zero(mut batch)
+}
+
+/// The linear part of the inverse S-box affine map: bit `i` is `y[i+2] ^ y[i+5] ^ y[i+7]`.
+@inline
+priv fn aes_unaffine(mut q: [simd<u8, 32>; 8]) {
+    let y = q
+    for i in 0..8 { q[i] = y[(i + 2) & 7] ^ y[(i + 5) & 7] ^ y[(i + 7) & 7] }
+}
+
+/// InvSubBytes for a state already XORed with `0x63`. With `S(x) = A(1/x)`, the inverse S-box is
+/// `A⁻¹ ∘ S ∘ A⁻¹`, so the forward circuit serves both directions. [[aes_sub_core]] leaves out the
+/// constant that the second `A⁻¹` would cancel.
+@inline
+priv fn aes_unsub(mut q: [simd<u8, 32>; 8]) {
+    aes_unaffine(mut q)
+    aes_sub_core(mut q)
+    aes_unaffine(mut q)
+}
+
+/// InvShiftRows in each 16-byte half.
+@inline
+priv fn aes_unshift(mut q: [simd<u8, 32>; 8]) {
+    let rows = std.simd.u8x32.from_array([
+        0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3,
+        0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3,
+    ])
+    for i in 0..8 { q[i] = std.simd.u8x32.swizzle(q[i], rows) }
+}
+
+/// InvMixColumns, as MixColumns after `a[i] ^= 4 * (a[i] ^ a[i+2])`.
+@inline
+priv fn aes_unmix(mut q: [simd<u8, 32>; 8]) {
+    let next = std.simd.u8x32.from_array([
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
+    ])
+    let opp = std.simd.u8x32.from_array([
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+    ])
+    let d = q
+    for i in 0..8 { d[i] = q[i] ^ std.simd.u8x32.swizzle(q[i], opp) }
+    // Multiply by 4 modulo x^8 + x^4 + x^3 + x + 1.
+    q[0] = q[0] ^ d[6]
+    q[1] = q[1] ^ d[6] ^ d[7]
+    q[2] = q[2] ^ d[0] ^ d[7]
+    q[3] = q[3] ^ d[1] ^ d[6]
+    q[4] = q[4] ^ d[2] ^ d[6] ^ d[7]
+    q[5] = q[5] ^ d[3] ^ d[7]
+    q[6] = q[6] ^ d[4]
+    q[7] = q[7] ^ d[5]
+    let m = q
+    for i in 0..8 {
+        let rot = std.simd.u8x32.swizzle(q[i], next)
+        d[i] = q[i] ^ rot
+        m[i] = rot ^ std.simd.u8x32.swizzle(d[i], opp)
+    }
+    q[0] = m[0] ^ d[7]
+    q[1] = m[1] ^ d[0] ^ d[7]
+    q[2] = m[2] ^ d[1]
+    q[3] = m[3] ^ d[2] ^ d[7]
+    q[4] = m[4] ^ d[3] ^ d[7]
+    q[5] = m[5] ^ d[4]
+    q[6] = m[6] ^ d[5]
+    q[7] = m[7] ^ d[6]
+    aes_wipe_planes(mut d)
+}
+
+/// Decrypts sixteen blocks in place (FIPS 197 §5.3) with the planes from [[aes_rk_to_planes]].
+/// Those carry `0x63` in rounds `1..=rounds`, which is the constant [[aes_unsub]] expects.
+/// InvShiftRows and InvMixColumns leave a state filled with `0x63` unchanged.
+priv fn aes_decrypt(keys: [u8; 3840], rounds: u64, mut batch: [u8; 256]) requires rounds == 10 || rounds == 14 {
+    let q: [simd<u8, 32>; 8] = [std.simd.u8x32.splat(0); 8]
+    for i in 0..8 { q[i] = std.simd.u8x32.load(batch, 32 * i) }
+    aes_transpose(mut q)
+    aes_add_key(mut q, keys, rounds)
+    for n in 1..rounds {
+        aes_unshift(mut q)
+        aes_unsub(mut q)
+        aes_add_key(mut q, keys, rounds - n)
+        aes_unmix(mut q)
+    }
+    aes_unshift(mut q)
+    aes_unsub(mut q)
+    aes_add_key(mut q, keys, 0)
+    aes_transpose(mut q)
+    for i in 0..8 { std.simd.u8x32.store(q[i], mut batch, 32 * i) }
+    aes_wipe_planes(mut q)
+}
